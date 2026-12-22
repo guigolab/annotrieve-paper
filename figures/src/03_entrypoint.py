@@ -1,4 +1,4 @@
-"""Figure 3 (entry points): Annotrieve's API, CLI and web interface, as an Inkscape SVG.
+"""Figure 3 (entry points): Annotrieve's API, CLI and web interface.
 
 Laid out after the mockup GUIplots/Slide3.png. A header band (the Annotrieve wordmark, an API box and
 a CLI box with its commands, arrows from the API to the CLI and to the GUI) sits over a large GUI box,
@@ -14,27 +14,23 @@ in which views of the live site illustrate:
                               custom GFF / JSON button (private uploads), and the public registry on
                               GitHub (GitHub mark, link)
 
-Same three stages as 03_web_interface.py, whose views (and their state: favourites, filter set,
-genome browser window) this script reuses:
+Three stages; the intermediate files go to a temporary directory, deleted at the end:
 
-1. capture: each view is printed from headless Chromium as a vector PDF cropped to the panel:
-   figures/pdf/03_entrypoint_panels/<panel>.pdf.
+1. capture: each view is printed from headless Chromium as a vector PDF cropped to the panel.
 2. compose: the panels, converted to SVG with text kept as text, are placed in their slots (see
-   layout()), one Inkscape layer per panel, clipped; the header, the GUI box and every title are SVG
-   text and shapes in their own layers: figures/svg/03_entrypoint.svg.
+   layout()), clipped; the header, the GUI box and every title are SVG text and shapes.
 3. export (Inkscape): figures/pdf/03_entrypoint.pdf and a 600 dpi PNG preview.
-   After editing the SVG by hand, re-export it with --export-only (compose would overwrite it).
 
 Usage:
-    python 03_entrypoint.py                        # capture all panels, compose, export
-    python 03_entrypoint.py --only filters,upload  # capture these again, compose, export
-    python 03_entrypoint.py --compose-only         # re-place the captured panels (layout edits)
-    python 03_entrypoint.py --export-only          # export the (hand-edited) SVG to PDF and PNG
+    python 03_entrypoint.py
 """
 
 import argparse
-import importlib
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 from html import escape
 from pathlib import Path
 
@@ -42,16 +38,16 @@ from playwright.sync_api import sync_playwright
 
 import webshot as ws
 
-web = importlib.import_module("03_web_interface")   # views shared with the full web-interface figure
-
-FIGURES_DIR = web.FIGURES_DIR
+FIGURES_DIR = Path(__file__).resolve().parents[1]   # paper/figures
 NAME = "03_entrypoint"
 PAGE = (174, 87.5)  # mm: two-column width, landscape (70% of the first draft's 125 mm)
 PT = 25.4 / 72      # mm per point
+INKSCAPE = os.environ.get("INKSCAPE") or shutil.which("inkscape") \
+    or "/Applications/Inkscape.app/Contents/MacOS/inkscape"
 
 # --- text ---------------------------------------------------------------------------------------
-API_URL = "genome.crg.es/annotrieve/api-docs/"
-GUI_URL = "genome.crg.es/annotrieve"
+API_URL = "genome.crg.cat/annotrieve/api-docs/"
+GUI_URL = "genome.crg.cat/annotrieve"
 CLI_URL = "https://github.com/guigolab/annocli"
 CLI_COMMANDS = ["annocli download", "annocli summary", "annocli stats", "annocli alias"]
 TITLES = {"A": "Search and filtering", "B": "Comparison", "C": "Visualisation",
@@ -86,20 +82,54 @@ LINE = 0.35         # mm: boxes and arrows
 # Crops, as fractions (left, top, right, bottom) of the captured panel.
 CROPS = {}
 
-# --- state of the views not shared with 03_web_interface.py -----------------------------------------
+# --- state of the views -----------------------------------------------------------------------------
+TAXID_AVES = "8782"
+FAVORITES = [   # compared, and drawn as reference lines in the analytics
+    "7ae71b92eb53161f964a5ee63cff5efe",   # Gallus gallus GRCg7b, Ensembl
+    "987b42a7f1f0e96f38a66c54005490b7",   # Gallus gallus GRCg7b, RefSeq
+    "f4289e2f52d0e3acd6c0462ade0dd004",   # Passer domesticus, Ensembl
+    "b47e42e575c790572aedc056810be3ef",   # Passer domesticus, RefSeq
+]
+FILTER_SET = ("aves", "#8b5cf6")          # name and colour of the analytics filter set: all of Aves
+EMPTY_FILTERS = {
+    "selectedTaxons": [], "selectedOrganisms": [], "selectedAssemblies": [], "selectedBioprojects": [],
+    "selectedAssemblyLevels": [], "selectedAssemblyStatuses": [], "onlyRefGenomes": False,
+    "biotypes": [], "featureTypes": [], "featureSources": [], "pipelines": [], "providers": [],
+    "databaseSources": [], "buscoCompleteFrom": None, "buscoCompleteTo": None,
+}
 JBROWSE_ACCESSION = "GCA_016699485.1"            # Gallus gallus bGalGal1.mat.broiler.GRCg7b
 JBROWSE_WINDOW = ("1", 4_687_784, 5_058_189)     # region shown (seqid, start, end)
 JBROWSE_HIDDEN_TRACKS = ["Hiller Lab, Senckenberg Research Institute"]   # TOGA
 JBROWSE_VIEWPORT = (1600, 860)
-TAXONOMY_VIEWPORT = (1500, 1150)  # as the tree of 03_web_interface.py
+TAXONOMY_VIEWPORT = (1500, 1150)
 
 
 # --- views ----------------------------------------------------------------------------------------
 
+def local_storage():
+    """The favourites and the filter set, as the app persists them (zustand, localStorage)."""
+    favorites = [ws.api_get(f"annotations/{annotation_id}") for annotation_id in FAVORITES]
+    name, color = FILTER_SET
+    subset = {
+        "id": "figure-filter-set", "name": name, "color": color,
+        "filters": {**EMPTY_FILTERS, "selectedTaxons": [{"taxid": TAXID_AVES, "scientific_name": "Aves"}]},
+        "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z",
+    }
+    return {
+        "selected-annotations-storage": {
+            "state": {"annotationsCart": [[a["annotation_id"], a] for a in favorites]}, "version": 0},
+        "annotation-subsets-storage": {"state": {"subsets": [subset]}, "version": 1},
+    }
+
+
+def goto(page, route):
+    page.goto(f"{ws.BASE_URL}{route}", wait_until="networkidle")
+
+
 def capture_filters(page, path):
     """The annotations page's filter sidebar, from the app header down to Saved Filters."""
     ws.fit_viewport(page, width=1440, height=860)
-    web.goto(page, "/annotations/")
+    goto(page, "/annotations/")
     page.get_by_placeholder("Search by organism, taxon or assembly...").wait_for()
     page.get_by_text("Saved Filters").wait_for()
     ws.settle(page, 1500)
@@ -114,7 +144,7 @@ def capture_filters(page, path):
 def capture_download(page, path):
     """The Download Source button (with its info button) of the Annotation Overview."""
     ws.fit_viewport(page, width=1440, height=900)
-    web.goto(page, f"/annotations/?annotation_id={web.FAVORITES[0]}")
+    goto(page, f"/annotations/?annotation_id={FAVORITES[0]}")
     button = page.get_by_role("button", name="Download Source")
     button.wait_for()
     ws.settle(page, 1000)
@@ -128,7 +158,7 @@ def capture_download(page, path):
 def capture_upload(page, path):
     """The Upload custom GFF / JSON button of the favourites page."""
     ws.fit_viewport(page, width=1440, height=900)
-    web.goto(page, "/annotations/favorites/")
+    goto(page, "/annotations/favorites/")
     button = page.get_by_role("button", name="Upload custom GFF or JSON")
     button.wait_for()
     page.mouse.move(1, 1)
@@ -159,7 +189,7 @@ def capture_jbrowse(page, path):
     seqid, start, end = JBROWSE_WINDOW
     flank = round((end - start + 1) / 1.2 * 0.1)
     ws.fit_viewport(page, width=JBROWSE_VIEWPORT[0], height=JBROWSE_VIEWPORT[1])
-    web.goto(page, f"/jbrowse/?accession={JBROWSE_ACCESSION}&loc={seqid}:{start + flank}..{end - flank}")
+    goto(page, f"/jbrowse/?accession={JBROWSE_ACCESSION}&loc={seqid}:{start + flank}..{end - flank}")
     embed = page.locator(".jbrowse-embed")
     embed.wait_for()
     page.get_by_text(re.compile(r"^\d+ annotations?$")).first.wait_for()
@@ -187,17 +217,79 @@ def capture_jbrowse(page, path):
     ws.print_region(page, region, path, pad=0)
 
 
+def capture_overview(page, path, annotation_id):
+    ws.fit_viewport(page, width=800, height=1000)   # sidebar at 90% of the window: 720 px
+    goto(page, f"/annotations/?annotation_id={annotation_id}")
+    heading = page.get_by_role("heading", name="Annotation Overview")
+    heading.wait_for()
+    page.get_by_role("button", name="Expand Coding Genes details").wait_for()
+    sidebar = page.locator("div.fixed", has=heading)
+    ws.prepare(page)
+    needed = page.evaluate("s => s.children[0].offsetHeight + s.children[1].scrollHeight + 2",
+                           sidebar.element_handle())
+    ws.fit_viewport(page, height=needed)
+    ws.print_element(page, sidebar, path, pad=0)
+
+
+def capture_analytics(page, path, tab):
+    ws.fit_viewport(page, width=1440, height=600)
+    goto(page, "/annotations/analytics/")
+    page.get_by_role("button", name="Busco", exact=True).wait_for()
+    page.get_by_role("button", name="All annotations").first.click()   # deselect the live filters
+    page.locator("aside button", has_text=FILTER_SET[0]).first.click()
+    page.get_by_role("button", name="Close filter sets").click()
+    page.get_by_role("button", name=tab, exact=True).click()
+    page.get_by_role("button", name="Histogram").click()
+    ws.settle(page, 1500)
+    page.get_by_title("Select favorites to show as reference lines on the chart").click()
+    page.get_by_text("Favorite references").wait_for()
+    ws.settle(page, 1000)
+    for button in page.locator("button", has_text=re.compile("Gallus gallus|Passer domesticus")).all():
+        button.click()
+    page.get_by_label(f"{len(FAVORITES)} reference lines active").wait_for()
+    page.locator("svg g.reference-lines line").first.wait_for(state="attached")   # 0 px tall: "hidden"
+    page.mouse.move(1, 1)
+    ws.settle(page, 2000)
+    ws.print_viewport(page, path)
+
+
+def taxonomy(page, view, viewport=(1500, 1150)):
+    # The tree is sized by the height. The width leaves the bottom toolbar, laid out in half the
+    # viewport, room for one row.
+    ws.fit_viewport(page, width=viewport[0], height=viewport[1])
+    goto(page, f"/taxonomy/?taxon={TAXID_AVES}" + (f"&view={view}" if view else ""))
+    ws.wait_gone(page, "text=Loading tree data…")
+    page.locator("canvas").first.wait_for()
+    ws.settle(page, 2500)
+
+
+def tree(page, mode, viewport=(1500, 1150)):
+    taxonomy(page, "constant-branch", viewport)
+    page.get_by_role("button", name="Leaf rank").click()
+    page.locator("#rank-family").click()
+    page.keyboard.press("Escape")
+    ws.settle(page, 2000)
+    strip = page.get_by_role("toolbar", name="Stack chart options")
+    strip.get_by_role("combobox").click()
+    page.get_by_role("option", name=mode, exact=True).click()
+    labels = strip.get_by_role("switch")
+    if labels.get_attribute("aria-checked") != "true":
+        labels.click()
+    page.mouse.move(1, 1)
+    ws.settle(page, 2500)
+
+
 def capture_taxonomy(page, path):
     """The whole taxonomy page: tree of Aves to family, BUSCO, with its toolbars, legend and the
     children of Aves."""
-    web.tree(page, "BUSCO", viewport=TAXONOMY_VIEWPORT)   # the tree is sized when the page loads
+    tree(page, "BUSCO", viewport=TAXONOMY_VIEWPORT)   # the tree is sized when the page loads
     ws.print_viewport(page, path)
 
 
 CAPTURES = {
     "filters": capture_filters,
-    "overview": lambda page, path: web.capture_overview(page, path, web.FAVORITES[0]),
-    "analytics_busco": web.CAPTURES["analytics_busco"],
+    "overview": lambda page, path: capture_overview(page, path, FAVORITES[0]),
+    "analytics_busco": lambda page, path: capture_analytics(page, path, "Busco"),
     "jbrowse": capture_jbrowse,
     "taxonomy": capture_taxonomy,
     "download": capture_download,
@@ -254,9 +346,9 @@ def layout(sizes):
     ((a0, a1), (b0, b1), (d0, d1)), top, bottom = columns(sizes)
     title = TITLE_SIZE * PT
 
-    # A, under the GUI heading: the filter sidebar as tall as the space left, the overview beside it,
+    # A, under the GUI heading and its link: the filter sidebar as tall as the space left, the overview beside it,
     # cropped at the bottom
-    titles["A"] = (a0, TITLE_BASELINE + 6.0)
+    titles["A"] = (a0, TITLE_BASELINE + 9.6)
     a_top = titles["A"][1] + 2.0
     if "filters" in sizes:
         places["filters"] = fit(sizes["filters"], (a0, a_top, a1 - a0, bottom - a_top), align=(0, 0))
@@ -350,12 +442,12 @@ def gui_frame(sizes):
     ((a0, a1), (b0, b1), (d0, d1)), _, bottom = columns(sizes)
     rule = f'style="fill:none;stroke:{RULE};stroke-width:0.25"'
     # gui = text(a0, TITLE_BASELINE + 0.4, "GUI", HEADING_SIZE, 700)
-    gui = text(a0, TITLE_BASELINE + 0.4, "SPA", HEADING_SIZE, 700)
+    gui = text(a0, TITLE_BASELINE + 0.4, "Web App", HEADING_SIZE, 700)
     lines = [box(x, y, w, h, r=1.8),
              f'<path d="M{(a1 + b0) / 2:.2f},{y + 2.5} V{bottom}" {rule}/>',
              f'<path d="M{(b1 + d0) / 2:.2f},{y + 2.5} V{bottom}" {rule}/>',
              f'<path d="M{a0},{E_ROW[0]} H{d1}" {rule}/>',
-             gui, link(a0 + 0.72 * HEADING_SIZE * PT * 3 + 1.5, TITLE_BASELINE, GUI_URL)]
+             gui, link(a0, TITLE_BASELINE + 4.4, GUI_URL)]
     return layer("GUI", "\n".join(lines))
 
 
@@ -408,14 +500,22 @@ def registry():
                  + link(x, y0 + E_STEP, url))
 
 
-def compose(panel_dir, out_svg):
+def _svg_body(svg, prefix):
+    """The content of an SVG document and its size, with every id prefixed (unique in the figure)."""
+    head = re.search(r"<svg\b[^>]*>", svg)
+    width, height = (float(v) for v in re.search(r'viewBox="0 0 ([\d.]+) ([\d.]+)"', head.group(0)).groups())
+    body = svg[head.end():svg.rindex("</svg>")]
+    body = re.sub(r'\bid="', f'id="{prefix}-', body)
+    body = re.sub(r"url\(#", f"url(#{prefix}-", body)
+    body = re.sub(r'href="#', f'href="#{prefix}-', body)
+    return body, width, height
+
+
+def compose(panel_dir):
     panels = {}   # name: (svg body, crop rectangle in the panel's own units)
     for name in CAPTURES:
         pdf = panel_dir / f"{name}.pdf"
-        if not pdf.exists():
-            print(f"skipped {name}: {pdf} not captured yet")
-            continue
-        body, pw, ph = web._svg_body(ws.pdf_to_svg(pdf), name)
+        body, pw, ph = _svg_body(ws.pdf_to_svg(pdf), name)
         cl, ct, cr, cb = CROPS.get(name, (0, 0, 0, 0))
         panels[name] = (body, (cl * pw, ct * ph, pw * (1 - cl - cr), ph * (1 - ct - cb)))
     sizes = {name: crop[2:] for name, (_, crop) in panels.items()}
@@ -437,7 +537,7 @@ def compose(panel_dir, out_svg):
     layers.append(registry())
 
     width, height = PAGE
-    svg = (
+    return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"\n'
         '     xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"\n'
@@ -445,37 +545,40 @@ def compose(panel_dir, out_svg):
         f'     width="{width}mm" height="{height}mm" viewBox="0 0 {width} {height}">\n'
         '<sodipodi:namedview inkscape:document-units="mm"/>\n'
         + "\n".join(layers) + "\n</svg>\n")
-    out_svg.parent.mkdir(parents=True, exist_ok=True)
-    out_svg.write_text(svg)
-    print(f"wrote {out_svg}  ({width} x {height} mm, {out_svg.stat().st_size / 1e6:.1f} MB)")
+
+
+def export(svg, pdf, png):
+    """PDF (text embedded as fonts) and a 600 dpi PNG preview, with Inkscape."""
+    for out, options in ((pdf, ["--export-type=pdf"]),
+                         (png, ["--export-type=png", "--export-dpi=600", "--export-background=white",
+                                "--export-background-opacity=1"])):
+        out.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([INKSCAPE, str(svg), *options, f"--export-filename={out}"], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"wrote {out}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--only", help=f"comma-separated panels to capture ({', '.join(CAPTURES)})")
-    parser.add_argument("--compose-only", action="store_true", help="skip the capture stage")
-    parser.add_argument("--export-only", action="store_true", help="only export the SVG to PDF and PNG")
     parser.add_argument("--scale", type=float, default=ws.DEVICE_SCALE,
                         help=f"device scale factor: resolution of the canvas images (default {ws.DEVICE_SCALE})")
     parser.add_argument("--outdir", type=Path, default=FIGURES_DIR,
-                        help="output root: <outdir>/svg, <outdir>/pdf, <outdir>/png (default paper/figures)")
+                        help="output root: <outdir>/pdf, <outdir>/png (default paper/figures)")
     args = parser.parse_args()
-    panel_dir = args.outdir / "pdf" / f"{NAME}_panels"
-    svg = args.outdir / "svg" / f"{NAME}.svg"
 
-    if not (args.compose_only or args.export_only):
-        names = args.only.split(",") if args.only else list(CAPTURES)
-        storage = web.local_storage()
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        storage = local_storage()
         with sync_playwright() as p:
             browser = p.chromium.launch()
-            for name in names:
+            for name, capture in CAPTURES.items():
                 context = ws.new_context(browser, local_storage=storage, device_scale=args.scale)
-                CAPTURES[name](context.new_page(), panel_dir / f"{name}.pdf")
+                capture(context.new_page(), tmp / f"{name}.pdf")
                 context.close()
             browser.close()
-    if not args.export_only:
-        compose(panel_dir, svg)
-    web.export(svg, args.outdir / "pdf" / f"{NAME}.pdf", args.outdir / "png" / f"{NAME}.png")
+        svg = tmp / f"{NAME}.svg"
+        svg.write_text(compose(tmp))
+        export(svg, args.outdir / "pdf" / f"{NAME}.pdf", args.outdir / "png" / f"{NAME}.png")
 
 
 if __name__ == "__main__":
